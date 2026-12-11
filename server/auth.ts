@@ -1,12 +1,16 @@
 import crypto from 'node:crypto';
 import type { NextFunction, Request, Response } from 'express';
-import type { UserRole } from '../src/types/index';
+import type { UserRole } from '../src/types/index.js';
 
 // Read signing key from environment, falling back to an ephemeral cryptographic secret in memory
-const SESSION_SECRET =
+// until hydrated from shared database configuration (when MONGODB_URI is enabled without SESSION_SECRET).
+const ENV_SESSION_SECRET =
   process.env.SESSION_SECRET && process.env.SESSION_SECRET.trim().length >= 16
     ? process.env.SESSION_SECRET.trim()
-    : crypto.randomBytes(32).toString('hex');
+    : '';
+
+let activeSessionSecret = ENV_SESSION_SECRET || crypto.randomBytes(32).toString('hex');
+let secretInitPromise: Promise<void> | null = null;
 
 const TOKEN_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 export const SESSION_COOKIE_NAME = 'cc_session';
@@ -19,6 +23,25 @@ export interface SessionPayload {
 
 export interface AuthenticatedRequest extends Request {
   auth?: SessionPayload;
+}
+
+export async function ensureSessionSecret(
+  loadSharedSecret: () => Promise<string | null>
+): Promise<void> {
+  if (ENV_SESSION_SECRET) return;
+  if (!secretInitPromise) {
+    secretInitPromise = loadSharedSecret()
+      .then((shared) => {
+        if (shared && shared.length >= 16) {
+          activeSessionSecret = shared;
+        }
+      })
+      .catch((err) => {
+        secretInitPromise = null;
+        console.warn('Unable to load shared session secret:', err instanceof Error ? err.message : err);
+      });
+  }
+  await secretInitPromise;
 }
 
 /**
@@ -59,7 +82,7 @@ export function signSessionToken(userId: string, role: UserRole): string {
   };
   const encodedPayload = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
   const signature = crypto
-    .createHmac('sha256', SESSION_SECRET)
+    .createHmac('sha256', activeSessionSecret)
     .update(encodedPayload)
     .digest('base64url');
   return `${encodedPayload}.${signature}`;
@@ -76,7 +99,7 @@ export function verifySessionToken(token: string): SessionPayload | null {
   if (!encodedPayload || !signature) return null;
 
   const expectedSig = crypto
-    .createHmac('sha256', SESSION_SECRET)
+    .createHmac('sha256', activeSessionSecret)
     .update(encodedPayload)
     .digest('base64url');
 
@@ -104,7 +127,11 @@ function parseCookies(cookieHeader: string | undefined): Record<string, string> 
     const key = pair.slice(0, idx).trim();
     const val = pair.slice(idx + 1).trim();
     if (key) {
-      result[key] = decodeURIComponent(val);
+      try {
+        result[key] = decodeURIComponent(val);
+      } catch {
+        result[key] = val;
+      }
     }
   }
   return result;
@@ -112,14 +139,17 @@ function parseCookies(cookieHeader: string | undefined): Record<string, string> 
 
 function isSameOriginCookieRequest(req: Request): boolean {
   const origin = req.headers.origin;
-  const host = (req.headers['x-forwarded-host'] as string | undefined) || req.headers.host;
-  if (!origin || !host) {
+  const forwardedHost = req.headers['x-forwarded-host'];
+  const rawHost =
+    (typeof forwardedHost === 'string' ? forwardedHost.split(',')[0]?.trim() : undefined) ||
+    req.headers.host;
+  if (!origin || !rawHost) {
     // Allow same-origin requests without Origin header (e.g., server-side or non-CORS same-origin)
     return true;
   }
   try {
     const parsedOrigin = new URL(origin);
-    return parsedOrigin.host === host;
+    return parsedOrigin.host === rawHost;
   } catch {
     return false;
   }

@@ -6,7 +6,7 @@ A full-stack job portal built with **React**, **TypeScript**, **Tailwind CSS**, 
 
 ```text
 ├── api/
-│   └── index.ts              # Vercel Serverless Function entry point for /api/*
+│   └── [...route].ts         # Vercel catch-all Serverless Function for /api/*
 ├── server/
 │   ├── app.ts                # Shared Express app setup
 │   ├── auth.ts               # scrypt password hashing, HMAC session tokens, role guards
@@ -54,6 +54,6 @@ npm run build
    - Go to [vercel.com/new](https://vercel.com/new) and import your GitHub repository.
    - Vercel automatically uses `vercel.json` (`npm run build` -> `dist/` + `/api/*` serverless function).
 3. **Configure Environment Variables in Vercel** *(recommended for production persistence)*:
-   - `MONGODB_URI`: Your MongoDB Atlas connection string (e.g. `mongodb+srv://...`). Without this variable, Vercel uses temporary `/tmp` storage that resets between cold starts.
+   - `MONGODB_URI`: Your MongoDB Atlas connection string (e.g. `mongodb+srv://...`). In MongoDB Atlas **Network Access**, allow `0.0.0.0/0` so Vercel serverless functions can connect. Without `MONGODB_URI`, Vercel uses temporary `/tmp` storage that resets between cold starts.
    - `SESSION_SECRET`: A random 32+ character string so user sessions remain valid across serverless invocations.
 4. Click **Deploy**.

@@ -1,8 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { filterJobs, formatPostedDate, sortJobsForListing, summarizeCompanies } from './jobFilters';
-import { validateJobPostingForm, validateLoginForm, validateRegistrationForm } from './validation';
-import type { Job } from '../types/index';
+import { filterJobs, formatPostedDate, sortJobsForListing, summarizeCompanies } from './jobFilters.js';
+import { validateJobPostingForm, validateLoginForm, validateRegistrationForm } from './validation.js';
+import type { Job } from '../types/index.js';
 
 const SAMPLE_JOBS: Job[] = [
   {

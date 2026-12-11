@@ -1,4 +1,4 @@
-import type { CompanySummary, Job, JobFilterCriteria } from '../types/index';
+import type { CompanySummary, Job, JobFilterCriteria } from '../types/index.js';
 
 /**
  * Filters jobs by keyword (title, company, skills, description),

@@ -3,8 +3,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { MongoClient, type Db } from 'mongodb';
-import type { Application, Job, PublicUser } from '../src/types/index';
-import { hashPassword } from './auth';
+import type { Application, Job, PublicUser } from '../src/types/index.js';
+import { hashPassword } from './auth.js';
 
 export interface StoredUser extends PublicUser {
   passwordHash: string;
@@ -33,6 +33,7 @@ export const RESUMES_DIR = path.resolve(BASE_DATA_DIR, 'resumes');
 
 const globalForMongo = globalThis as unknown as {
   __careerConnectMongoPromise?: Promise<MongoClient>;
+  __careerConnectSeedPromise?: Promise<void>;
   __careerConnectSeeded?: boolean;
 };
 
@@ -501,7 +502,31 @@ function buildSeedDatabase(): { schema: DatabaseSchema; demoResumeFileId: string
 }
 
 function getMongoUri(): string {
-  return (process.env.MONGODB_URI || '').trim();
+  const raw = (process.env.MONGODB_URI || '').trim().replace(/^["']|["']$/g, '');
+  if (!raw || raw === 'undefined' || raw === 'null' || raw.startsWith('MY_')) {
+    return '';
+  }
+  if (!/^mongodb(\+srv)?:\/\//i.test(raw)) {
+    return '';
+  }
+  return raw;
+}
+
+export function getStorageDiagnostics(): {
+  storage: 'mongodb' | 'ephemeral-tmp' | 'local-json';
+  mongoSchemeValid: boolean;
+  isLocalMongoTarget: boolean;
+} {
+  const raw = (process.env.MONGODB_URI || '').trim().replace(/^["']|["']$/g, '');
+  const validUri = getMongoUri();
+  const isLocalMongoTarget = Boolean(
+    validUri && /^mongodb:\/\/(?:localhost|127\.0\.0\.1|0\.0\.0\.0)(?::|\/|$)/i.test(validUri)
+  );
+  return {
+    storage: validUri ? 'mongodb' : process.env.VERCEL ? 'ephemeral-tmp' : 'local-json',
+    mongoSchemeValid: Boolean(!raw || validUri),
+    isLocalMongoTarget,
+  };
 }
 
 async function getMongoDb(): Promise<Db | null> {
@@ -509,43 +534,84 @@ async function getMongoDb(): Promise<Db | null> {
   if (!uri) return null;
 
   if (!globalForMongo.__careerConnectMongoPromise) {
-    const client = new MongoClient(uri);
-    globalForMongo.__careerConnectMongoPromise = client.connect();
+    const client = new MongoClient(uri, {
+      serverSelectionTimeoutMS: 5000,
+      connectTimeoutMS: 5000,
+      maxPoolSize: 5,
+    });
+    globalForMongo.__careerConnectMongoPromise = client.connect().catch((err) => {
+      globalForMongo.__careerConnectMongoPromise = undefined;
+      throw err;
+    });
   }
   const client = await globalForMongo.__careerConnectMongoPromise;
   const db = client.db();
 
   if (!globalForMongo.__careerConnectSeeded) {
-    const usersCount = await db.collection('users').countDocuments();
-    const jobsCount = await db.collection('jobs').countDocuments();
-    if (usersCount === 0 && jobsCount === 0) {
-      const seeded = buildSeedDatabase();
-      if (seeded.schema.users.length > 0) {
-        await db.collection('users').insertMany(seeded.schema.users.map((u) => ({ ...u })));
-      }
-      if (seeded.schema.jobs.length > 0) {
-        await db.collection('jobs').insertMany(seeded.schema.jobs.map((j) => ({ ...j })));
-      }
-      if (seeded.schema.applications.length > 0) {
-        await db.collection('applications').insertMany(seeded.schema.applications.map((a) => ({ ...a })));
-      }
-      await db.collection('resumes').updateOne(
-        { fileId: seeded.demoResumeFileId },
-        {
-          $set: {
-            fileId: seeded.demoResumeFileId,
-            fileName: 'Alex_Chen_Resume.txt',
-            contentBase64: seeded.demoResumeBuffer.toString('base64'),
-            createdAt: new Date().toISOString(),
-          },
-        },
-        { upsert: true }
-      );
+    if (!globalForMongo.__careerConnectSeedPromise) {
+      globalForMongo.__careerConnectSeedPromise = (async () => {
+        const usersCount = await db.collection('users').countDocuments();
+        const jobsCount = await db.collection('jobs').countDocuments();
+        if (usersCount === 0 && jobsCount === 0) {
+          const seeded = buildSeedDatabase();
+          if (seeded.schema.users.length > 0) {
+            await db.collection('users').insertMany(seeded.schema.users.map((u) => ({ ...u })));
+          }
+          if (seeded.schema.jobs.length > 0) {
+            await db.collection('jobs').insertMany(seeded.schema.jobs.map((j) => ({ ...j })));
+          }
+          if (seeded.schema.applications.length > 0) {
+            await db.collection('applications').insertMany(seeded.schema.applications.map((a) => ({ ...a })));
+          }
+          await db.collection('resumes').updateOne(
+            { fileId: seeded.demoResumeFileId },
+            {
+              $set: {
+                fileId: seeded.demoResumeFileId,
+                fileName: 'Alex_Chen_Resume.txt',
+                contentBase64: seeded.demoResumeBuffer.toString('base64'),
+                createdAt: new Date().toISOString(),
+              },
+            },
+            { upsert: true }
+          );
+        }
+        globalForMongo.__careerConnectSeeded = true;
+      })().catch((err) => {
+        globalForMongo.__careerConnectSeedPromise = undefined;
+        throw err;
+      });
     }
-    globalForMongo.__careerConnectSeeded = true;
+    await globalForMongo.__careerConnectSeedPromise;
   }
 
   return db;
+}
+
+export async function getOrCreateMongoSessionSecret(): Promise<string | null> {
+  const mongoDb = await getMongoDb();
+  if (!mongoDb) return null;
+
+  const col = mongoDb.collection<{ key: string; value: string; createdAt: string }>('system_config');
+  const existing = await col.findOne({ key: 'session_secret' }, { projection: { _id: 0, value: 1 } });
+  if (existing?.value && existing.value.length >= 16) {
+    return existing.value;
+  }
+
+  const generated = crypto.randomBytes(32).toString('hex');
+  const updated = await col.findOneAndUpdate(
+    { key: 'session_secret' },
+    {
+      $setOnInsert: {
+        key: 'session_secret',
+        value: generated,
+        createdAt: new Date().toISOString(),
+      },
+    },
+    { upsert: true, returnDocument: 'after', projection: { _id: 0, value: 1 } }
+  );
+
+  return updated?.value || generated;
 }
 
 function readLocalDb(): DatabaseSchema {

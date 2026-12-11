@@ -11,15 +11,15 @@ import type {
   JobType,
   PlatformStats,
   UserRole,
-} from '../src/types/index';
-import { filterJobs, sortJobsForListing, summarizeCompanies } from '../src/utils/jobFilters';
+} from '../src/types/index.js';
+import { filterJobs, sortJobsForListing, summarizeCompanies } from '../src/utils/jobFilters.js';
 import {
   isSafeHttpUrl,
   isValidEmail,
   validateJobPostingForm,
   validateLoginForm,
   validateRegistrationForm,
-} from '../src/utils/validation';
+} from '../src/utils/validation.js';
 import {
   clearSessionCookie,
   hashPassword,
@@ -30,8 +30,15 @@ import {
   signSessionToken,
   verifyPassword,
   type AuthenticatedRequest,
-} from './auth';
-import { readDb, readResumeFile, saveResumeFile, toPublicUser, writeDb } from './db';
+} from './auth.js';
+import {
+  getStorageDiagnostics,
+  readDb,
+  readResumeFile,
+  saveResumeFile,
+  toPublicUser,
+  writeDb,
+} from './db.js';
 
 const ALLOWED_JOB_TYPES: JobType[] = ['Full-Time', 'Part-Time', 'Internship'];
 const ALLOWED_CATEGORIES: JobCategory[] = [
@@ -104,10 +111,11 @@ export function createApiRouter(): Router {
   const router = Router();
 
   router.get('/health', (_req, res: Response) => {
+    const diag = getStorageDiagnostics();
     res.json({
       ok: true,
       service: 'CareerConnect API',
-      storage: process.env.MONGODB_URI ? 'mongodb' : process.env.VERCEL ? 'ephemeral-tmp' : 'local-json',
+      ...diag,
     });
   });
 
