@@ -1,6 +1,8 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
+import { MongoClient, type Db } from 'mongodb';
 import type { Application, Job, PublicUser } from '../src/types/index';
 import { hashPassword } from './auth';
 
@@ -21,13 +23,22 @@ export interface DatabaseSchema {
   passwordResets: PasswordResetEntry[];
 }
 
-const DATA_DIR = path.resolve(process.cwd(), 'data');
-const DB_FILE = path.resolve(DATA_DIR, 'careerconnect.json');
-export const RESUMES_DIR = path.resolve(DATA_DIR, 'resumes');
+// On Vercel, process.cwd() is read-only; fall back to os.tmpdir() when VERCEL=1
+const BASE_DATA_DIR = process.env.VERCEL
+  ? path.resolve(os.tmpdir(), 'careerconnect-data')
+  : path.resolve(process.cwd(), 'data');
+
+const DB_FILE = path.resolve(BASE_DATA_DIR, 'careerconnect.json');
+export const RESUMES_DIR = path.resolve(BASE_DATA_DIR, 'resumes');
+
+const globalForMongo = globalThis as unknown as {
+  __careerConnectMongoPromise?: Promise<MongoClient>;
+  __careerConnectSeeded?: boolean;
+};
 
 function ensureStorageDirectories(): void {
-  if (!fs.existsSync(DATA_DIR)) {
-    fs.mkdirSync(DATA_DIR, { recursive: true });
+  if (!fs.existsSync(BASE_DATA_DIR)) {
+    fs.mkdirSync(BASE_DATA_DIR, { recursive: true });
   }
   if (!fs.existsSync(RESUMES_DIR)) {
     fs.mkdirSync(RESUMES_DIR, { recursive: true });
@@ -54,29 +65,8 @@ export function resolveSafeResumePath(fileId: string): string | null {
   return resolved;
 }
 
-export function saveResumeFile(originalName: string, contentBuffer: Buffer): {
-  fileId: string;
-  cleanName: string;
-} {
-  ensureStorageDirectories();
-  const baseName = path.basename(originalName || 'resume.pdf').replace(/[^a-zA-Z0-9._-]/g, '_');
-  const ext = path.extname(baseName).toLowerCase();
-  const allowedExt = ['.pdf', '.doc', '.docx', '.txt'].includes(ext) ? ext : '.pdf';
-  const cleanName = baseName.endsWith(allowedExt) ? baseName : `${baseName}${allowedExt}`;
-  const fileId = `${Date.now()}_${crypto.randomBytes(6).toString('hex')}${allowedExt}`;
-  const targetPath = resolveSafeResumePath(fileId);
-  if (!targetPath) {
-    throw new Error('Invalid resume file path.');
-  }
-  fs.writeFileSync(targetPath, contentBuffer);
-  return { fileId, cleanName };
-}
-
-function buildSeedDatabase(): DatabaseSchema {
-  ensureStorageDirectories();
-
-  // Create a realistic sample resume document on disk for the demo candidate
-  const demoResumeContent = [
+function buildDemoResumeContent(): string {
+  return [
     'ALEX CHEN — PRODUCT & FRONTEND ENGINEER',
     'Location: San Francisco, CA | Email: alex.chen@careerconnect.demo',
     '',
@@ -91,13 +81,11 @@ function buildSeedDatabase(): DatabaseSchema {
     'SKILLS',
     'React, TypeScript, Tailwind CSS, Node.js, Express, PostgreSQL, Figma',
   ].join('\n');
+}
 
+function buildSeedDatabase(): { schema: DatabaseSchema; demoResumeFileId: string; demoResumeBuffer: Buffer } {
   const demoResumeFileId = 'seed_alex_chen_resume.txt';
-  const demoResumePath = resolveSafeResumePath(demoResumeFileId);
-  if (demoResumePath) {
-    fs.writeFileSync(demoResumePath, demoResumeContent, 'utf8');
-  }
-
+  const demoResumeBuffer = Buffer.from(buildDemoResumeContent(), 'utf8');
   const demoPassHash = hashPassword('DemoPass123!');
 
   const users: StoredUser[] = [
@@ -501,19 +489,75 @@ function buildSeedDatabase(): DatabaseSchema {
   ];
 
   return {
-    users,
-    jobs,
-    applications,
-    passwordResets: [],
+    schema: {
+      users,
+      jobs,
+      applications,
+      passwordResets: [],
+    },
+    demoResumeFileId,
+    demoResumeBuffer,
   };
 }
 
-export function readDb(): DatabaseSchema {
+function getMongoUri(): string {
+  return (process.env.MONGODB_URI || '').trim();
+}
+
+async function getMongoDb(): Promise<Db | null> {
+  const uri = getMongoUri();
+  if (!uri) return null;
+
+  if (!globalForMongo.__careerConnectMongoPromise) {
+    const client = new MongoClient(uri);
+    globalForMongo.__careerConnectMongoPromise = client.connect();
+  }
+  const client = await globalForMongo.__careerConnectMongoPromise;
+  const db = client.db();
+
+  if (!globalForMongo.__careerConnectSeeded) {
+    const usersCount = await db.collection('users').countDocuments();
+    const jobsCount = await db.collection('jobs').countDocuments();
+    if (usersCount === 0 && jobsCount === 0) {
+      const seeded = buildSeedDatabase();
+      if (seeded.schema.users.length > 0) {
+        await db.collection('users').insertMany(seeded.schema.users.map((u) => ({ ...u })));
+      }
+      if (seeded.schema.jobs.length > 0) {
+        await db.collection('jobs').insertMany(seeded.schema.jobs.map((j) => ({ ...j })));
+      }
+      if (seeded.schema.applications.length > 0) {
+        await db.collection('applications').insertMany(seeded.schema.applications.map((a) => ({ ...a })));
+      }
+      await db.collection('resumes').updateOne(
+        { fileId: seeded.demoResumeFileId },
+        {
+          $set: {
+            fileId: seeded.demoResumeFileId,
+            fileName: 'Alex_Chen_Resume.txt',
+            contentBase64: seeded.demoResumeBuffer.toString('base64'),
+            createdAt: new Date().toISOString(),
+          },
+        },
+        { upsert: true }
+      );
+    }
+    globalForMongo.__careerConnectSeeded = true;
+  }
+
+  return db;
+}
+
+function readLocalDb(): DatabaseSchema {
   ensureStorageDirectories();
   if (!fs.existsSync(DB_FILE)) {
     const seeded = buildSeedDatabase();
-    writeDb(seeded);
-    return seeded;
+    const demoResumePath = resolveSafeResumePath(seeded.demoResumeFileId);
+    if (demoResumePath) {
+      fs.writeFileSync(demoResumePath, seeded.demoResumeBuffer);
+    }
+    writeLocalDb(seeded.schema);
+    return seeded.schema;
   }
   try {
     const raw = fs.readFileSync(DB_FILE, 'utf8');
@@ -526,14 +570,137 @@ export function readDb(): DatabaseSchema {
     };
   } catch {
     const seeded = buildSeedDatabase();
-    writeDb(seeded);
-    return seeded;
+    const demoResumePath = resolveSafeResumePath(seeded.demoResumeFileId);
+    if (demoResumePath) {
+      fs.writeFileSync(demoResumePath, seeded.demoResumeBuffer);
+    }
+    writeLocalDb(seeded.schema);
+    return seeded.schema;
   }
 }
 
-export function writeDb(data: DatabaseSchema): void {
+function writeLocalDb(data: DatabaseSchema): void {
   ensureStorageDirectories();
   const tempPath = `${DB_FILE}.${process.pid}.tmp`;
   fs.writeFileSync(tempPath, JSON.stringify(data, null, 2), 'utf8');
   fs.renameSync(tempPath, DB_FILE);
+}
+
+export async function readDb(): Promise<DatabaseSchema> {
+  const mongoDb = await getMongoDb();
+  if (!mongoDb) {
+    return readLocalDb();
+  }
+
+  const [users, jobs, applications, passwordResets] = await Promise.all([
+    mongoDb.collection<StoredUser>('users').find({}, { projection: { _id: 0 } }).toArray(),
+    mongoDb.collection<Job>('jobs').find({}, { projection: { _id: 0 } }).toArray(),
+    mongoDb.collection<Application>('applications').find({}, { projection: { _id: 0 } }).toArray(),
+    mongoDb
+      .collection<PasswordResetEntry>('password_resets')
+      .find({}, { projection: { _id: 0 } })
+      .toArray(),
+  ]);
+
+  return { users, jobs, applications, passwordResets };
+}
+
+async function syncCollectionById<T extends { id: string }>(
+  mongoDb: Db,
+  collectionName: string,
+  items: T[]
+): Promise<void> {
+  const col = mongoDb.collection<T>(collectionName);
+  if (items.length > 0) {
+    await col.bulkWrite(
+      items.map((item) => ({
+        replaceOne: {
+          filter: { id: item.id } as never,
+          replacement: { ...item },
+          upsert: true,
+        },
+      }))
+    );
+  }
+  const activeIds = items.map((item) => item.id);
+  await col.deleteMany({ id: { $nin: activeIds } } as never);
+}
+
+export async function writeDb(data: DatabaseSchema): Promise<void> {
+  const mongoDb = await getMongoDb();
+  if (!mongoDb) {
+    writeLocalDb(data);
+    return;
+  }
+
+  await Promise.all([
+    syncCollectionById(mongoDb, 'users', data.users),
+    syncCollectionById(mongoDb, 'jobs', data.jobs),
+    syncCollectionById(mongoDb, 'applications', data.applications),
+    (async () => {
+      const resetsCol = mongoDb.collection<PasswordResetEntry>('password_resets');
+      await resetsCol.deleteMany({});
+      if (data.passwordResets.length > 0) {
+        await resetsCol.insertMany(data.passwordResets.map((r) => ({ ...r })));
+      }
+    })(),
+  ]);
+}
+
+export async function saveResumeFile(
+  originalName: string,
+  contentBuffer: Buffer
+): Promise<{ fileId: string; cleanName: string }> {
+  const baseName = path.basename(originalName || 'resume.pdf').replace(/[^a-zA-Z0-9._-]/g, '_');
+  const ext = path.extname(baseName).toLowerCase();
+  const allowedExt = ['.pdf', '.doc', '.docx', '.txt'].includes(ext) ? ext : '.pdf';
+  const cleanName = baseName.endsWith(allowedExt) ? baseName : `${baseName}${allowedExt}`;
+  const fileId = `${Date.now()}_${crypto.randomBytes(6).toString('hex')}${allowedExt}`;
+
+  const mongoDb = await getMongoDb();
+  if (mongoDb) {
+    await mongoDb.collection('resumes').updateOne(
+      { fileId },
+      {
+        $set: {
+          fileId,
+          fileName: cleanName,
+          contentBase64: contentBuffer.toString('base64'),
+          createdAt: new Date().toISOString(),
+        },
+      },
+      { upsert: true }
+    );
+    return { fileId, cleanName };
+  }
+
+  ensureStorageDirectories();
+  const targetPath = resolveSafeResumePath(fileId);
+  if (!targetPath) {
+    throw new Error('Invalid resume file path.');
+  }
+  fs.writeFileSync(targetPath, contentBuffer);
+  return { fileId, cleanName };
+}
+
+export async function readResumeFile(fileId: string): Promise<Buffer | null> {
+  const safeBase = path.basename(fileId).replace(/[^a-zA-Z0-9._-]/g, '');
+  if (!safeBase || safeBase !== fileId) {
+    return null;
+  }
+
+  const mongoDb = await getMongoDb();
+  if (mongoDb) {
+    const doc = await mongoDb
+      .collection<{ fileId: string; contentBase64: string }>('resumes')
+      .findOne({ fileId: safeBase }, { projection: { _id: 0 } });
+    if (!doc?.contentBase64) return null;
+    return Buffer.from(doc.contentBase64, 'base64');
+  }
+
+  const targetPath = resolveSafeResumePath(safeBase);
+  if (!targetPath || !fs.existsSync(targetPath)) {
+    return null;
+  }
+  return fs.readFileSync(targetPath);
 }
