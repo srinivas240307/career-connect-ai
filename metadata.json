@@ -1,0 +1,6 @@
+{
+  "name": "CareerConnect",
+  "description": "A modern full-stack job portal connecting job seekers with employers through real-time job discovery, resume management, and applicant tracking.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
